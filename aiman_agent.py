@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Shreya Bot v4.1 — Production-Grade AI Community Manager & Admin Workspace
-@agentshreya_bot | AI MAN Community | Render-ready
+@agentshreya_bot | AI MAN Community | Render-ready (Multi-Key Rotation)
 """
 
 import asyncio
@@ -59,15 +59,51 @@ Thread(
     daemon=True,
 ).start()
 
+
 # ─────────────────────────────────────────────────────────────────────────────
-# CONFIGURATION
+# CONFIGURATION (Supports 1 or Many API Keys per Provider)
 # ─────────────────────────────────────────────────────────────────────────────
-BOT_TOKEN       = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_USER_ID   = int(os.getenv("ADMIN_USER_ID", "0") or "0")
-GEMINI_API_KEY  = os.getenv("GEMINI_API_KEY", "").strip()
-GROQ_API_KEY    = os.getenv("GROQ_API_KEY", "").strip()
-MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY", "").strip()
-LOG_CHANNEL_ID  = int(os.getenv("LOG_CHANNEL_ID", "0") or "0")
+def _parse_keys(base_env: str) -> List[str]:
+    """
+    Loads API keys from:
+      - base_env (e.g. GEMINI_API_KEY="k1,k2,k3" or single key "k1")
+      - base_env + "S" (e.g. GEMINI_API_KEYS="k1,k2")
+      - numbered vars (e.g. GEMINI_API_KEY_1, GEMINI_API_KEY_2, ...)
+    Deduplicates while preserving order.
+    """
+    chunks: List[str] = []
+    for name in (base_env, f"{base_env}S"):
+        val = os.getenv(name, "")
+        if val:
+            chunks.append(val)
+
+    prefix = f"{base_env}_"
+    numbered = sorted(
+        (k for k in os.environ if k.startswith(prefix)),
+        key=lambda x: (len(x), x),
+    )
+    for k in numbered:
+        val = os.getenv(k, "")
+        if val:
+            chunks.append(val)
+
+    seen = set()
+    keys: List[str] = []
+    for chunk in chunks:
+        for item in re.split(r'[\s,;]+', chunk):
+            clean = item.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                keys.append(clean)
+    return keys
+
+
+BOT_TOKEN        = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_USER_ID    = int(os.getenv("ADMIN_USER_ID", "0") or "0")
+GEMINI_API_KEYS  = _parse_keys("GEMINI_API_KEY")
+GROQ_API_KEYS    = _parse_keys("GROQ_API_KEY")
+MISTRAL_API_KEYS = _parse_keys("MISTRAL_API_KEY")
+LOG_CHANNEL_ID   = int(os.getenv("LOG_CHANNEL_ID", "0") or "0")
 
 ALLOWED_GROUPS: List[int] = [
     int(g.strip())
@@ -79,7 +115,10 @@ GROUP_ANON_BOT_ID = 1087968824  # @GroupAnonymousBot
 
 GEMINI_MODELS: List[str] = [
     m.strip()
-    for m in os.getenv("GEMINI_MODELS", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite").split(",")
+    for m in os.getenv(
+        "GEMINI_MODELS",
+        "gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+    ).split(",")
     if m.strip()
 ]
 
@@ -111,31 +150,34 @@ SETTINGS_META: Dict[str, str] = {
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# LLM PROVIDER STACK — Gemini 2.5 First, Shared Async httpx Client
+# LLM PROVIDER STACK — Multi-Key Round-Robin + Cooldown Rotation
 # ─────────────────────────────────────────────────────────────────────────────
 LLM_STACK: List[Dict[str, Any]] = [
     {
         "name":   "gemini",
         "url":    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-        "key":    lambda: GEMINI_API_KEY,
+        "keys":   lambda: GEMINI_API_KEYS,
         "models": GEMINI_MODELS,
-        "active": lambda: bool(GEMINI_API_KEY),
+        "active": lambda: bool(GEMINI_API_KEYS),
     },
     {
         "name":   "groq",
         "url":    "https://api.groq.com/openai/v1/chat/completions",
-        "key":    lambda: GROQ_API_KEY,
+        "keys":   lambda: GROQ_API_KEYS,
         "models": ["llama-3.3-70b-versatile"],
-        "active": lambda: bool(GROQ_API_KEY),
+        "active": lambda: bool(GROQ_API_KEYS),
     },
     {
         "name":   "mistral",
         "url":    "https://api.mistral.ai/v1/chat/completions",
-        "key":    lambda: MISTRAL_API_KEY,
+        "keys":   lambda: MISTRAL_API_KEYS,
         "models": ["mistral-large-latest", "mistral-small-latest"],
-        "active": lambda: bool(MISTRAL_API_KEY),
+        "active": lambda: bool(MISTRAL_API_KEYS),
     },
 ]
+
+_rr_index: Dict[str, int] = {}
+_key_cooldown: Dict[str, float] = {}
 
 _http: Optional[httpx.AsyncClient] = None
 _bg_tasks: List[asyncio.Task] = []
@@ -597,8 +639,20 @@ def check_loop(chat_id: int, sender_id: int) -> bool:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# LLM ENGINE
+# LLM ENGINE (Multi-Key Round-Robin + Per-Key Cooldown)
 # ─────────────────────────────────────────────────────────────────────────────
+def _get_rotated_keys(provider_name: str, keys: List[str]) -> List[str]:
+    if not keys:
+        return []
+    now = time.time()
+    n = len(keys)
+    start = _rr_index.get(provider_name, 0) % n
+    _rr_index[provider_name] = (start + 1) % n
+    rotated = keys[start:] + keys[:start]
+    ready = [k for k in rotated if _key_cooldown.get(k, 0) <= now]
+    return ready if ready else rotated
+
+
 async def call_llm(
     messages: List[dict],
     max_tokens: int = 500,
@@ -614,7 +668,9 @@ async def call_llm(
         if not provider["active"]():
             continue
         url = provider["url"]
-        key = provider["key"]()
+        pname = provider["name"]
+        keys = _get_rotated_keys(pname, provider["keys"]())
+
         for model in provider["models"]:
             payload: Dict[str, Any] = {
                 "model":       model,
@@ -622,35 +678,54 @@ async def call_llm(
                 "max_tokens":  max_tokens,
                 "temperature": temperature,
             }
-            # Disable thinking on Gemini 2.5 Flash for fast, non-truncated JSON calls
             if (
-                provider["name"] == "gemini"
+                pname == "gemini"
                 and gemini_reasoning is not None
                 and "2.5" in model
             ):
                 payload["reasoning_effort"] = gemini_reasoning
 
-            headers = {
-                "Content-Type":  "application/json",
-                "Authorization": f"Bearer {key}",
-            }
-            try:
-                r = await client.post(url, json=payload, headers=headers)
-                if r.status_code == 200:
-                    data = r.json()
-                    choices = data.get("choices") or []
-                    if choices:
-                        raw = (choices[0].get("message", {}).get("content") or "").strip()
-                        result = kill_loop(raw)
-                        if result:
-                            log.info(f"LLM OK [{provider['name']}/{model}]")
-                            return result
-                else:
-                    log.warning(
-                        f"LLM {provider['name']}/{model}: HTTP {r.status_code} — {r.text[:160]}"
-                    )
-            except Exception as e:
-                log.warning(f"LLM {provider['name']}/{model}: {e}")
+            for key in keys:
+                # Skip if this key just entered cooldown on an earlier model in this same call
+                if _key_cooldown.get(key, 0) > time.time() and len(keys) > 1:
+                    continue
+
+                headers = {
+                    "Content-Type":  "application/json",
+                    "Authorization": f"Bearer {key}",
+                }
+                try:
+                    r = await client.post(url, json=payload, headers=headers)
+                    if r.status_code == 200:
+                        data = r.json()
+                        choices = data.get("choices") or []
+                        if choices:
+                            raw = (choices[0].get("message", {}).get("content") or "").strip()
+                            result = kill_loop(raw)
+                            if result:
+                                log.info(f"LLM OK [{pname}/{model}] key=..{key[-4:]}")
+                                return result
+                    elif r.status_code == 429:
+                        _key_cooldown[key] = time.time() + 65
+                        log.warning(
+                            f"429 rate limit [{pname}/{model}] key=..{key[-4:]} -> 65s cooldown"
+                        )
+                    elif r.status_code in (401, 403):
+                        _key_cooldown[key] = time.time() + 3600
+                        log.warning(
+                            f"Auth/Key error {r.status_code} [{pname}] key=..{key[-4:]} -> 1h cooldown"
+                        )
+                    elif r.status_code in (400, 404):
+                        log.warning(
+                            f"Model error {r.status_code} [{pname}/{model}] — {r.text[:160]}"
+                        )
+                        break  # Model-level issue; skip remaining keys for this model
+                    else:
+                        log.warning(
+                            f"LLM {pname}/{model} key=..{key[-4:]}: HTTP {r.status_code} — {r.text[:140]}"
+                        )
+                except Exception as e:
+                    log.warning(f"LLM {pname}/{model} key=..{key[-4:]}: {e}")
 
     return None
 
@@ -900,7 +975,6 @@ async def auto_cleanup_worker(bot):
                     )
                 except Exception:
                     pass
-                # Stop probing already-deleted low-value bot replies
                 if item.get("user_msg_id") is not None:
                     _reply_pairs.pop((item["chat_id"], item["user_msg_id"]), None)
             elif now - item["ts"] < 3600:
@@ -1051,7 +1125,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ── 1. Bot & Anonymous Admin Routing Gate ────────────────────────────────
     if user.is_bot or is_anon_admin:
-        # Require explicit @agentshreya_bot tag + actual message content
         if not bot_tagged:
             return
         stripped_bot_msg = re.sub(rf'@{re.escape(bot_username)}\b', '', text, flags=re.I).strip()
@@ -1218,7 +1291,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         and not is_reply_to_other_bot
     )
 
-    # Preserve shield: never trigger when a user replies to another random bot
     if is_reply_to_other_bot and not bot_tagged:
         return
 
@@ -1247,7 +1319,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not clean_text:
         return
 
-    # Passive rate limit only (direct @tags & direct replies to Shreya always go through)
     if not is_direct and is_rate_limited(chat_id):
         return
 
@@ -1358,7 +1429,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Ask anything freely (no word cap or topic limits).\n\n"
             "<b>Commands:</b>\n"
             "/settings — Toggle moderation &amp; cleanup features\n"
-            "/stats — Live runtime metrics\n"
+            "/stats — Live runtime metrics &amp; key counts\n"
             "/honeypot — Drop a fresh rotating trap now\n"
             "/broadcast &lt;msg&gt; — Send to allowed groups\n"
             "/clear — Wipe private DM memory",
@@ -1451,7 +1522,13 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         or update.message.from_user.id != ADMIN_USER_ID
     ):
         return
-    providers = [p["name"] for p in LLM_STACK if p["active"]()]
+    now = time.time()
+    providers = [
+        f"{p['name']} ({len(p['keys']())} keys)"
+        for p in LLM_STACK
+        if p["active"]()
+    ]
+    cooling = sum(1 for ts in _key_cooldown.values() if ts > now)
     await update.message.reply_text(
         f"📊 <b>Live Stats</b>\n\n"
         f"💬 Msgs today: <code>{_daily['msgs']}</code>\n"
@@ -1459,7 +1536,8 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🔗 Orphan pairs tracked: <code>{len(_reply_pairs)}</code>\n"
         f"🧹 Cleanup queue: <code>{len(_cleanup_q)}</code>\n"
         f"⚠️ Risk profiles: <code>{len(_risk)}</code>\n"
-        f"🤖 Active LLMs: <code>{', '.join(providers) or 'NONE'}</code>",
+        f"🤖 Active LLMs: <code>{', '.join(providers) or 'NONE'}</code>\n"
+        f"⏳ Keys on cooldown: <code>{cooling}</code>",
         parse_mode="HTML",
     )
 
@@ -1478,7 +1556,11 @@ async def on_startup(app):
         limits=httpx.Limits(max_connections=15, max_keepalive_connections=8),
     )
 
-    active_providers = [p["name"] for p in LLM_STACK if p["active"]()]
+    active_providers = [
+        f"{p['name']}({len(p['keys']())})"
+        for p in LLM_STACK
+        if p["active"]()
+    ]
     if not active_providers:
         log.error("CRITICAL: Set GEMINI_API_KEY, GROQ_API_KEY, or MISTRAL_API_KEY.")
     else:
